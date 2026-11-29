@@ -113,9 +113,48 @@ class TestToolCalling:
         assert ollama_tool_calls[0]["id"] == "call_123"
         assert ollama_tool_calls[0]["type"] == "function"
         assert ollama_tool_calls[0]["function"]["name"] == "get_weather"
-        assert (
-            ollama_tool_calls[0]["function"]["arguments"] == '{"location": "New York"}'
+        # Ollama clients require arguments as an object, not a JSON string
+        assert ollama_tool_calls[0]["function"]["arguments"] == {"location": "New York"}
+
+    def test_translate_tool_calls_invalid_arguments(self, chat_translator):
+        """Invalid or partial JSON arguments become an empty object."""
+        ollama_tool_calls = chat_translator._translate_tool_calls(
+            [{"id": "c", "function": {"name": "f", "arguments": '{"loc'}}]
         )
+
+        assert ollama_tool_calls[0]["function"]["arguments"] == {}
+
+    def test_history_tool_calls_converted_to_openai(self, chat_translator):
+        """Ollama tool calls in history get id/type and string arguments."""
+        request = OllamaChatRequest(
+            model="llama2",
+            messages=[
+                OllamaChatMessage(role="user", content="Rollos auf 40 Prozent"),
+                OllamaChatMessage(
+                    role="assistant",
+                    content="",
+                    tool_calls=[
+                        {
+                            "function": {
+                                "name": "HassSetPosition",
+                                "arguments": {"name": "Rollos", "position": 40},
+                            }
+                        }
+                    ],
+                ),
+                OllamaChatMessage(role="tool", content='{"success": true}'),
+            ],
+        )
+
+        result = chat_translator.translate_request(request)
+
+        assistant, tool = result.messages[1], result.messages[2]
+        call = assistant.tool_calls[0]
+        assert call["id"] == "call_1_0"
+        assert call["type"] == "function"
+        assert call["function"]["name"] == "HassSetPosition"
+        assert call["function"]["arguments"] == '{"name": "Rollos", "position": 40}'
+        assert tool.tool_call_id == "call_1_0"
 
     def test_translate_function_call_legacy(self, chat_translator):
         """Test translation of legacy function call to Ollama format."""
@@ -132,7 +171,7 @@ class TestToolCalling:
         assert ollama_tool_calls[0]["id"] == "call_legacy"
         assert ollama_tool_calls[0]["type"] == "function"
         assert ollama_tool_calls[0]["function"]["name"] == "get_weather"
-        assert ollama_tool_calls[0]["function"]["arguments"] == '{"location": "Boston"}'
+        assert ollama_tool_calls[0]["function"]["arguments"] == {"location": "Boston"}
 
     def test_translate_response_with_tool_calls(self, chat_translator):
         """Test full response translation with tool calls."""

@@ -325,6 +325,83 @@ class TestChatRouterChat:
             assert body["done"] is True
 
     @pytest.mark.asyncio
+    async def test_chat_streaming_with_tools_returns_single_complete_chunk(
+        self, mock_settings, mock_request
+    ):
+        """Streaming request with tools: one NDJSON chunk with a complete tool call.
+
+        OpenAI backends stream tool call arguments in fragments; Ollama clients
+        (e.g. Home Assistant) need the whole call with arguments as an object.
+        """
+        chat_request = OllamaChatRequest(
+            model="gemma",
+            messages=[OllamaChatMessage(role="user", content="Rollos auf 40 Prozent")],
+            stream=True,
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "HassSetPosition",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                }
+            ],
+        )
+        upstream = {
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gemma",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "HassSetPosition",
+                                    "arguments": '{"name": "Rollos", "position": 40}',
+                                },
+                            }
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+        }
+
+        with patch("src.routers.chat.retry_client_context") as mock_client_ctx:
+            mock_client = AsyncMock()
+            mock_client_ctx.return_value.__aenter__.return_value = mock_client
+            mock_response = Mock()
+            mock_response.status_code = 200
+            mock_response.json.return_value = upstream
+            mock_client.request_with_retry.return_value = mock_response
+
+            from src.routers.chat import ollama_chat
+
+            with patch("src.routers.chat.get_body_json") as mock_get_body:
+                mock_get_body.return_value = chat_request.model_dump()
+                response = await ollama_chat(mock_request)
+
+            chunks = [chunk async for chunk in response.body_iterator]
+
+        sent = mock_client.request_with_retry.call_args.kwargs["json"]
+        assert sent["stream"] is False
+        assert response.media_type == "application/x-ndjson"
+        assert len(chunks) == 1
+        body = json.loads(chunks[0])
+        assert body["done"] is True
+        assert "tool_calls" not in body
+        tool_call = body["message"]["tool_calls"][0]
+        assert tool_call["function"]["name"] == "HassSetPosition"
+        assert tool_call["function"]["arguments"] == {"name": "Rollos", "position": 40}
+
+    @pytest.mark.asyncio
     async def test_chat_with_timeout(
         self, mock_settings, mock_translator, mock_request, ollama_chat_request
     ):

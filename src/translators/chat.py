@@ -326,6 +326,53 @@ class ChatTranslator(
             self.logger.error(f"Failed to translate tools: {e}")
             raise TranslationError(f"Tool translation failed: {e}")
 
+    def _parse_tool_arguments(self, arguments: Any) -> Dict[str, Any]:
+        """
+        Convert OpenAI tool call arguments (JSON string) to an Ollama object.
+
+        Ollama clients (e.g. the ollama Python library used by Home Assistant)
+        require ``function.arguments`` to be an object, not a JSON string.
+        """
+        if isinstance(arguments, dict):
+            return arguments
+        if not arguments:
+            return {}
+        try:
+            parsed = json.loads(arguments)
+        except (TypeError, json.JSONDecodeError):
+            self.logger.warning(
+                "Tool call arguments are not valid JSON, sending empty object",
+                extra={"extra_data": {"arguments": str(arguments)[:200]}},
+            )
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    def _to_openai_tool_calls(
+        self, ollama_tool_calls: List[Dict[str, Any]], id_prefix: str
+    ) -> List[Dict[str, Any]]:
+        """
+        Convert Ollama tool calls from message history to OpenAI format.
+
+        Ollama sends ``arguments`` as an object and usually no ``id``/``type``;
+        OpenAI-compatible backends expect a JSON string plus id and type.
+        """
+        openai_tool_calls = []
+        for index, tool_call in enumerate(ollama_tool_calls):
+            if not isinstance(tool_call, dict):
+                continue
+            function = tool_call.get("function", {}) or {}
+            arguments = function.get("arguments", {})
+            if not isinstance(arguments, str):
+                arguments = json.dumps(arguments or {}, ensure_ascii=False)
+            openai_tool_calls.append(
+                {
+                    "id": tool_call.get("id") or f"{id_prefix}_{index}",
+                    "type": tool_call.get("type", "function"),
+                    "function": {"name": function.get("name", ""), "arguments": arguments},
+                }
+            )
+        return openai_tool_calls
+
     def _translate_tool_calls(
         self, openai_tool_calls: List[Dict[str, Any]]
     ) -> List[Dict[str, Any]]:
@@ -349,8 +396,8 @@ class ChatTranslator(
                     "type": tool_call.get("type", "function"),
                     "function": {
                         "name": tool_call.get("function", {}).get("name", ""),
-                        "arguments": tool_call.get("function", {}).get(
-                            "arguments", "{}"
+                        "arguments": self._parse_tool_arguments(
+                            tool_call.get("function", {}).get("arguments", "{}")
                         ),
                     },
                 }
@@ -384,7 +431,9 @@ class ChatTranslator(
                 "type": "function",
                 "function": {
                     "name": openai_function_call.get("name", ""),
-                    "arguments": openai_function_call.get("arguments", "{}"),
+                    "arguments": self._parse_tool_arguments(
+                        openai_function_call.get("arguments", "{}")
+                    ),
                 },
             }
 
@@ -503,8 +552,12 @@ class ChatTranslator(
             messages.append(OpenAIMessage(role="user", content=request.prompt))  # type: ignore[call-arg]
 
         else:  # OllamaChatRequest
+            # Ollama tool results carry no tool_call_id; pair them in order with
+            # the ids of the preceding assistant tool calls
+            pending_tool_call_ids: List[str] = []
+
             # Convert each message
-            for msg in request.messages or []:
+            for msg_index, msg in enumerate(request.messages or []):
                 # Map Ollama roles to OpenAI roles
                 role = msg.role
                 if role not in ["system", "user", "assistant", "tool"]:
@@ -518,7 +571,14 @@ class ChatTranslator(
                 # Handle tool calls if present
                 tool_calls = None
                 if hasattr(msg, "tool_calls") and msg.tool_calls:
-                    tool_calls = msg.tool_calls
+                    tool_calls = self._to_openai_tool_calls(
+                        msg.tool_calls, id_prefix=f"call_{msg_index}"
+                    )
+                    pending_tool_call_ids = [tc["id"] for tc in tool_calls]
+
+                tool_call_id = None
+                if role == "tool" and pending_tool_call_ids:
+                    tool_call_id = pending_tool_call_ids.pop(0)
 
                 messages.append(
                     OpenAIMessage(
@@ -527,7 +587,7 @@ class ChatTranslator(
                         tool_calls=tool_calls,
                         name=None,
                         function_call=None,
-                        tool_call_id=None,
+                        tool_call_id=tool_call_id,
                     )
                 )
 

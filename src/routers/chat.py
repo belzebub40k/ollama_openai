@@ -486,7 +486,35 @@ async def ollama_chat(
         openai_request = translator.translate_request(request)
 
         async with retry_client_context() as client:
-            if request.stream:
+            if request.stream and request.tools:
+                # Tool calls arrive from OpenAI backends as many argument
+                # fragments, while Ollama clients expect one complete tool call.
+                # Request without streaming and send the result as a single
+                # NDJSON chunk; a tool call is only usable once complete anyway.
+                openai_request = openai_request.model_copy(update={"stream": False})
+                response = await make_openai_request(
+                    client, openai_request, stream=False
+                )
+                openai_response = OpenAIChatResponse(**response.json())
+                ollama_response = translator.translate_response(
+                    openai_response, request
+                )
+                single_chunk = (
+                    json.dumps(ollama_response.model_dump(exclude_none=True)) + "\n"
+                )
+
+                async def single_chunk_stream() -> AsyncGenerator[str, None]:
+                    yield single_chunk
+
+                return StreamingResponse(
+                    single_chunk_stream(),
+                    media_type="application/x-ndjson",
+                    headers={
+                        "X-Request-ID": request_id,
+                        "Cache-Control": "no-cache",
+                    },
+                )
+            elif request.stream:
                 # Return streaming response
                 return StreamingResponse(
                     stream_response(client, openai_request, request),
